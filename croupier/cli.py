@@ -71,15 +71,62 @@ def _reject_nonfinite(literal: str) -> float:
 def _ledger_cost_basis(intent: OrderIntent) -> tuple[dict[str, float], dict[str, float]]:
     """(sleeve cost basis, per-ticker cost basis) for the buy gates, from the
     ledger. Sells skip both gates, and a missing ledger file is not created."""
-    if intent.side != "buy" or not LEDGER_PATH.exists():
+    if intent.side != "buy":
         return {}, {}
     ticker = intent.ticker.upper()
-    with Ledger(LEDGER_PATH) as ledger:
-        positions = ledger.positions()
+    positions = []
+    if LEDGER_PATH.exists():
+        with Ledger(LEDGER_PATH) as ledger:
+            positions = ledger.positions()
     sleeve = sum(p.cost_basis for p in positions if p.sleeve == intent.sleeve)
     # Account-wide for the ticker: the cap bounds exposure to one name.
     held = sum(p.cost_basis for p in positions if p.ticker == ticker)
+    # Plus what earlier approvals still hold that no fill has covered.
+    pending = _unfilled_buys()
+    sleeve += sum(n for s, _, _, n in pending if s == intent.sleeve)
+    held += sum(n for _, t, _, n in pending if t == ticker)
     return {intent.sleeve: sleeve}, {ticker: held}
+
+
+def _unfilled_buys() -> list[tuple[str, str, object, float]]:
+    """(sleeve, ticker, UTC day, notional) of the approved, not-declined buy
+    quantity that no ledger fill covers yet, at the approved limit.
+
+    The ledger is written only by the agent's own `fill` report, so an
+    under-reported or never-reported fill must not free budget: until the
+    operator declines the approval (or the ledger covers its quantity), the
+    unfilled remainder still counts against the budget, position and AUTO
+    daily gates. Fails safe: a partly filled order keeps its remainder held."""
+    log = AuditLog(AUDIT_PATH)
+    records = log.records()
+    declined = {r.get("approval_id") for r in records
+                if r.get("kind") == Kind.DECLINE and r.get("known", True)}
+    filled: dict[str, float] = {}
+    if LEDGER_PATH.exists():
+        with Ledger(LEDGER_PATH) as ledger:
+            for f in ledger.fills():
+                filled[f.approval_id] = filled.get(f.approval_id, 0.0) + f.qty
+    approvals = {r["approval_id"]: r for r in records
+                 if r.get("kind") == Kind.CHECK and r.get("approved")
+                 and isinstance(r.get("approval_id"), str)}
+    out = []
+    for approval_id, rec in approvals.items():
+        intent = rec.get("intent") or {}
+        qty, limit = intent.get("qty"), _limit(intent)
+        if (approval_id in declined or intent.get("side") != "buy" or not limit
+                or not isinstance(qty, (int, float)) or isinstance(qty, bool)
+                or not math.isfinite(qty)):
+            continue
+        remaining = qty - filled.get(approval_id, 0.0)
+        if remaining <= 1e-9:
+            continue
+        try:
+            day = datetime.fromisoformat(rec["ts"]).astimezone(UTC).date()
+        except (KeyError, TypeError, ValueError):
+            day = None
+        out.append((intent.get("sleeve"), str(intent.get("ticker", "")).upper(),
+                    day, remaining * limit))
+    return out
 
 
 _NOT_IN_LEDGER_FLAGS = ("refused", "implausible", "bad_approval_id")
@@ -175,8 +222,8 @@ def cmd_check(payload: dict) -> int:
                              if p.sleeve == intent.sleeve
                              and p.ticker == intent.ticker.upper()), 0.0)
     # AUTO daily spend is likewise derived from the ledger (gross filled buys
-    # today, UTC), never the caller's claim. Approved-but-unfilled orders are
-    # not counted. Opened for AUTO sleeves only, so CONFIRM checks stay
+    # today, UTC), never the caller's claim, plus the unfilled part of orders
+    # approved today. Opened for AUTO sleeves only, so CONFIRM checks stay
     # side-effect free.
     if "auto_spent_today" in payload:
         print("warning: payload auto_spent_today is ignored; spend is read "
@@ -186,6 +233,10 @@ def cmd_check(payload: dict) -> int:
     if sleeve_cfg is not None and sleeve_cfg.mode == Mode.AUTO:
         with Ledger(LEDGER_PATH) as ledger:
             auto_spent_today = ledger.buys_on(intent.sleeve, datetime.now(UTC).date())
+        # Approved today but not (fully) filled still counts toward the cap.
+        today = datetime.now(UTC).date()
+        auto_spent_today += sum(n for s, _, d, n in _unfilled_buys()
+                                if s == intent.sleeve and d == today)
     verdict = AuditLog(AUDIT_PATH).check_and_log(
         intent, policy.config, snap,
         auto_spent_today,

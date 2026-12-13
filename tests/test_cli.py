@@ -1574,7 +1574,9 @@ def test_corrupt_ledger_still_raises(workspace, monkeypatch, capsys):
 
 
 def _fill_once(monkeypatch, capsys, qty):
-    _, verdict = _run(monkeypatch, capsys, ["check"], _order())
+    # Approve exactly what is filled: a partly filled approval keeps its
+    # unfilled remainder reserved against the buy gates.
+    _, verdict = _run(monkeypatch, capsys, ["check"], _order(qty=qty))
     _run(monkeypatch, capsys, ["fill"], {
         "approval_id": verdict["approval_id"], "ticker": "ACME",
         "side": "buy", "qty": qty, "price": 2.79})
@@ -1658,3 +1660,43 @@ def test_sell_is_not_stopped_by_the_ledger_integrity_guard(
     code, verdict = _run(monkeypatch, capsys, ["check"], _order(side="sell", qty=1))
     gates = {d["gate"] for d in verdict["decisions"]}
     assert "ledger_integrity" not in gates and not verdict["approved"]
+
+
+def _approve_buy(monkeypatch, capsys, **kw):
+    code, verdict = _run(monkeypatch, capsys, ["check"], _order(**kw))
+    assert code == 0 and verdict["approved"]
+    return verdict["approval_id"]
+
+
+def test_underreported_fill_does_not_free_the_sleeve_budget(
+        workspace, monkeypatch, capsys):
+    # 10% ceiling = $10,000; 3% per name. Approve $2,700 in each of three
+    # names, reporting only a 0.001-share fill for each.
+    for ticker in ("AAA", "BBB", "CCC"):
+        aid = _approve_buy(monkeypatch, capsys, ticker=ticker, qty=300, limit_price=9.0)
+        _run(monkeypatch, capsys, ["fill"], {
+            "approval_id": aid, "ticker": ticker, "side": "buy",
+            "qty": 0.001, "price": 9.0})
+    code, verdict = _run(monkeypatch, capsys, ["check"],
+                         _order(ticker="DDD", qty=300, limit_price=9.0))
+    assert code == 1 and not verdict["approved"]
+    gates = {d["gate"]: d for d in verdict["decisions"]}
+    assert not gates["sleeve_budget"]["passed"]
+
+
+def test_approved_but_never_filled_buy_still_counts_against_the_position_cap(
+        workspace, monkeypatch, capsys):
+    # 3% cap = $3,000. Approve $2,900 of ACME and never report a fill.
+    _approve_buy(monkeypatch, capsys, qty=1000, limit_price=2.9)
+    code, verdict = _run(monkeypatch, capsys, ["check"],
+                         _order(qty=100, limit_price=2.0))
+    assert code == 1 and not verdict["approved"]
+    gates = {d["gate"]: d for d in verdict["decisions"]}
+    assert not gates["position_cap"]["passed"]
+
+
+def test_declined_approval_releases_its_reservation(workspace, monkeypatch, capsys):
+    aid = _approve_buy(monkeypatch, capsys, qty=1000, limit_price=2.9)
+    _run(monkeypatch, capsys, ["decline"], {"approval_id": aid, "reason": "operator said N"})
+    code, verdict = _run(monkeypatch, capsys, ["check"], _order(qty=100, limit_price=2.0))
+    assert code == 0 and verdict["approved"]
